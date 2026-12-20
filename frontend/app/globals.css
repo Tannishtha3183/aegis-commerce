@@ -4,6 +4,9 @@
 
 :root {
   color-scheme: light;
+  --font-display: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "Manrope", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
   --bg-primary: #f8f8f4;
   --bg-secondary: #e8efe9;
   --accent-primary: #477d69;

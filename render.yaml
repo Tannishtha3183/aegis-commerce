@@ -20,7 +20,7 @@ services:
         sync: false
       # Update with your deployed frontend URL (comma-separated if multiple).
       - key: CORS_ORIGINS
-        value: http://localhost:3000,http://127.0.0.1:3000
+        value: https://aegis-commerce-web.onrender.com,http://localhost:3000,http://127.0.0.1:3000
       - key: DUCKDB_PATH
         value: data/commerce.duckdb
       - key: RANDOM_SEED
