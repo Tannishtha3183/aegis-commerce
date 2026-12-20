@@ -1,0 +1,39 @@
+# Full-Stack Render Blueprint for Aegis Commerce (Zero Vercel).
+# Deploys BOTH:
+#   1. aegis-commerce-api (FastAPI + DuckDB + LightGBM Docker service)
+#   2. aegis-commerce-web (Pure static HTML/JS/CSS served from global CDN)
+#
+# Deploy via: Render Dashboard -> New -> Blueprint -> Connect your GitHub repo.
+services:
+  - type: web
+    name: aegis-commerce-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      # Set your real key securely inside Render Dashboard (never commit to git).
+      - key: GEMINI_API_KEY
+        sync: false
+      # Update with your deployed frontend URL (comma-separated if multiple).
+      - key: CORS_ORIGINS
+        value: http://localhost:3000,http://127.0.0.1:3000
+      - key: DUCKDB_PATH
+        value: data/commerce.duckdb
+      - key: RANDOM_SEED
+        value: "42"
+
+  - type: web
+    name: aegis-commerce-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./out
+    autoDeploy: true
+    envVars:
+      # Set to your deployed aegis-commerce-api HTTPS URL (no trailing slash).
+      - key: NEXT_PUBLIC_API_URL
+        sync: false
