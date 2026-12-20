@@ -44,7 +44,7 @@ class Settings(BaseModel):
         )
     )
     gemini_model: str = Field(
-        default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     )
 
     random_seed: int = Field(

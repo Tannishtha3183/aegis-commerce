@@ -252,71 +252,157 @@ export interface SqlRunResponse {
   rows: Array<Record<string, string | number | boolean | null>>;
 }
 
-async function fetchJson<T>(path: string, init?: RequestInit): Promise<{ data: T; wireMs: number }> {
-  const t0 = performance.now();
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers || {}),
-    },
-    cache: "no-store",
-  });
-  const hdr = res.headers.get("x-process-time-ms");
-  const wireMs = hdr ? parseFloat(hdr) : Math.round((performance.now() - t0) * 100) / 100;
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
+const RETRYABLE_STATUS = new Set([408, 429, 502, 503, 504]);
+
+interface FetchOptions {
+  timeoutMs?: number;
+  retries?: number;
+  retryDelayMs?: number;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchJson<T>(
+  path: string,
+  init?: RequestInit,
+  opts: FetchOptions = {}
+): Promise<{ data: T; wireMs: number }> {
+  const timeoutMs = opts.timeoutMs ?? 20_000;
+  const retries = opts.retries ?? 2;
+  const retryDelayMs = opts.retryDelayMs ?? 900;
+
+  let lastError: Error = new Error("Request failed");
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const t0 = performance.now();
+
     try {
-      const errBody = await res.json();
-      msg = errBody?.error?.message || msg;
-    } catch {
-      /* ignore */
+      const res = await fetch(`${API_BASE}${path}`, {
+        ...init,
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          ...(init?.headers || {}),
+        },
+        cache: "no-store",
+      });
+      clearTimeout(timer);
+
+      const hdr = res.headers.get("x-process-time-ms");
+      const wireMs = hdr ? parseFloat(hdr) : Math.round((performance.now() - t0) * 100) / 100;
+
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try {
+          const errBody = await res.json();
+          msg = errBody?.error?.message || msg;
+        } catch {
+          /* ignore */
+        }
+        const err = new Error(msg);
+        if (RETRYABLE_STATUS.has(res.status) && attempt < retries) {
+          lastError = err;
+          await sleep(retryDelayMs * Math.pow(2, attempt));
+          continue;
+        }
+        throw err;
+      }
+
+      const data = (await res.json()) as T;
+      return { data, wireMs };
+    } catch (rawErr) {
+      clearTimeout(timer);
+      const isAbort = rawErr instanceof DOMException && rawErr.name === "AbortError";
+      const isNetwork = rawErr instanceof TypeError;
+      const err = isAbort
+        ? new Error("Request timed out — the API server may be waking up.")
+        : rawErr instanceof Error
+          ? rawErr
+          : new Error("Network error reaching API");
+      lastError = err;
+
+      if ((isAbort || isNetwork) && attempt < retries) {
+        await sleep(retryDelayMs * Math.pow(2, attempt));
+        continue;
+      }
+      throw err;
     }
-    throw new Error(msg);
   }
-  const data = (await res.json()) as T;
-  return { data, wireMs };
+
+  throw lastError;
 }
 
 export async function getHealth(): Promise<HealthData> {
-  const { data, wireMs } = await fetchJson<HealthData>("/health");
+  const { data, wireMs } = await fetchJson<HealthData>("/health", undefined, {
+    timeoutMs: 20_000,
+    retries: 2,
+    retryDelayMs: 1_000,
+  });
   return { ...data, wire_ms: wireMs };
 }
 
 export async function getTrafficMetrics(refresh = false): Promise<{ data: TrafficMetrics; wireMs: number }> {
-  return fetchJson<TrafficMetrics>(`/metrics/traffic${refresh ? "?refresh=true" : ""}`);
+  return fetchJson<TrafficMetrics>(
+    `/metrics/traffic${refresh ? "?refresh=true" : ""}`,
+    undefined,
+    { timeoutMs: 20_000, retries: 2, retryDelayMs: 1_000 }
+  );
 }
 
 export async function predictSession(payload: SessionTelemetryPayload): Promise<SessionPrediction> {
-  const { data, wireMs } = await fetchJson<SessionPrediction>("/predict/session", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
+  const { data, wireMs } = await fetchJson<SessionPrediction>(
+    "/predict/session",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    { timeoutMs: 10_000, retries: 1, retryDelayMs: 500 }
+  );
   return { ...data, wire_ms: wireMs };
 }
 
 export async function getCatalogSkus(): Promise<CatalogResponse> {
-  const { data } = await fetchJson<CatalogResponse>("/catalog/skus?limit=500");
+  const { data } = await fetchJson<CatalogResponse>("/catalog/skus?limit=500", undefined, {
+    timeoutMs: 20_000,
+    retries: 2,
+    retryDelayMs: 1_000,
+  });
   return data;
 }
 
 export async function auditProduct(payload: Record<string, unknown>): Promise<ProductAuditResponse> {
-  const { data } = await fetchJson<ProductAuditResponse>("/audit/product", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
+  const { data } = await fetchJson<ProductAuditResponse>(
+    "/audit/product",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    { timeoutMs: 25_000, retries: 0 }
+  );
   return data;
 }
 
 export async function getSqlQueries(): Promise<SqlQueriesResponse> {
-  const { data } = await fetchJson<SqlQueriesResponse>("/sql/queries");
+  const { data } = await fetchJson<SqlQueriesResponse>("/sql/queries", undefined, {
+    timeoutMs: 20_000,
+    retries: 2,
+    retryDelayMs: 1_000,
+  });
   return data;
 }
 
 export async function runSqlQuery(body: { query_id?: string; sql?: string; limit?: number }): Promise<SqlRunResponse> {
-  const { data } = await fetchJson<SqlRunResponse>("/sql/run", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
+  const { data } = await fetchJson<SqlRunResponse>(
+    "/sql/run",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+    { timeoutMs: 15_000, retries: 1, retryDelayMs: 600 }
+  );
   return data;
 }

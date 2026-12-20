@@ -276,12 +276,12 @@ def test_optimize_sku_gemini_live_path_and_error_fallback(
 
     monkeypatch.setattr(shelf_auditor, "_call_gemini_optimizer", _mock_gemini)
     live = shelf_auditor.optimize_sku_for_ai(sku, use_llm=True, cache_path=cache_file)
-    assert live.source == "gemini-2.5-flash"
+    assert live.source == "gemini-3.5-flash-lite"
     assert live.cache_hit is False
     assert live.score_after.is_ai_ready is True
 
     live_cached = shelf_auditor.optimize_sku_for_ai(sku, use_llm=True, cache_path=cache_file)
-    assert live_cached.source == "gemini-2.5-flash"
+    assert live_cached.source == "gemini-3.5-flash-lite"
     assert live_cached.cache_hit is True
 
 

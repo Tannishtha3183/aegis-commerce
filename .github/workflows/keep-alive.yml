@@ -1,0 +1,35 @@
+name: Keep Aegis Services Warm
+
+on:
+  schedule:
+    # Ping every 10 minutes to reduce Render free-tier idle spin-downs.
+    # For guaranteed sub-15m exact intervals, also add a free 5-min monitor on cron-job.org.
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping API /health
+        run: |
+          code=$(curl -sS -o /tmp/health.json -w "%{http_code} %{time_total}s" \
+            --retry 2 --retry-delay 5 --retry-all-errors --max-time 60 \
+            "https://aegis-commerce-api.onrender.com/health")
+          echo "API /health -> $code"
+          cat /tmp/health.json
+          echo ""
+          status=$(echo "$code" | awk '{print $1}')
+          test "$status" -eq 200
+
+      - name: Ping Web CDN root
+        run: |
+          code=$(curl -sS -o /dev/null -w "%{http_code} %{time_total}s" \
+            --retry 2 --retry-delay 3 --max-time 20 \
+            "https://aegis-commerce-web.onrender.com/")
+          echo "Web / -> $code"
+          status=$(echo "$code" | awk '{print $1}')
+          test "$status" -eq 200

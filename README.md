@@ -2,6 +2,8 @@
 
 **Stop stealth scrapers from burning origin bandwidth. Route autonomous AI shopping agents straight to high-converting, structured product feeds.**
 
+**[Live Web App](https://aegis-commerce-web.onrender.com)** · **[FastAPI Swagger Docs](https://aegis-commerce-api.onrender.com/docs)** · **[Health Check](https://aegis-commerce-api.onrender.com/health)**
+
 ![Next.js](https://img.shields.io/badge/Next.js-14.2.35-273B33?style=flat-square&logo=next.js)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.141-477D69?style=flat-square&logo=fastapi)
 ![DuckDB](https://img.shields.io/badge/DuckDB-1.5.6-B7D8C8?style=flat-square&logo=duckdb&logoColor=273B33)
@@ -113,7 +115,7 @@ Measured locally on Windows 10 (Python `3.10.11`, DuckDB `1.5.6`, LightGBM `4.7.
 | Method | Endpoint | Purpose |
 |---|---|---|
 | `GET` | `/health` | DuckDB connectivity & row counts, LightGBM readiness, Gemini config flag |
-| `GET` | `/metrics/traffic?refresh=false` | Cached DuckDB analytical SQL summaries (60s TTL + `st_mtime` invalidation) |
+| `GET` | `/metrics/traffic?refresh=false` | Pre-warmed DuckDB analytical SQL summaries (1h TTL + `st_mtime` invalidation) |
 | `POST` | `/predict/session` | Sub-20ms LightGBM session classification + fail-open edge action |
 | `POST` | `/audit/product` | Direct JSON or SSRF-safe public URL (`4s` timeout) → score diff + JSON-LD |
 | `GET` | `/catalog/skus` | Filterable 500-SKU audited catalog + empirical ROI baseline anchors |
@@ -199,7 +201,7 @@ Deploys **both** the backend API and the pure static frontend from a single [ren
    - On `aegis-commerce-web`: set **`NEXT_PUBLIC_API_URL`** to your `aegis-commerce-api` URL (e.g. `https://aegis-commerce-api.onrender.com`, no trailing slash).
 4. Once both deploy, copy your `aegis-commerce-web` URL (`https://aegis-commerce-web.onrender.com`) into **`CORS_ORIGINS`** on `aegis-commerce-api`.
 
-> **Note:** Render's free web tier sleeps after ~15 minutes of inactivity; the static frontend loads instantaneously worldwide, while the first API call after sleep takes ~30–50s to wake.
+> **Always-On Free Tier (Zero Cold Starts):** Render's free web tier sleeps after ~15 minutes of inactivity. This repo ships [.github/workflows/keep-alive.yml](.github/workflows/keep-alive.yml) (pings `/health` and `/` every 10 minutes). Because GitHub Actions cron can occasionally jitter past 15 minutes during high load, pair it with a free 5-minute HTTP monitor on **cron-job.org** or **UptimeRobot** pointing at `https://aegis-commerce-api.onrender.com/health` (no credit card required) to guarantee instant warm responses 24/7.
 
 ### Option B — Ultra-Fast Edge CDN: Cloudflare Pages (Frontend) + Render (API)
 
@@ -227,7 +229,8 @@ Starts FastAPI on `http://localhost:8000` and an ultra-lean `nginx:1.27-alpine` 
 - **SSRF Protection:** `/audit/product` URL scraping restricts schemes to `http`/`https`, validates every DNS resolution and redirect hop (`<= 3` hops) against private/loopback/link-local/reserved IP ranges, enforces a `4.0s` timeout, and caps body reads at `2 MB`.
 - **Read-Only SQL Guard:** `/sql/run` opens DuckDB with `read_only=True`, enforces single `SELECT`/`WITH` statements, and blocks mutating, extension, and filesystem keywords.
 - **ML Fail-Open Safeguard:** Low-confidence scraper predictions with positive cart progression fail open to `ALLOW_HUMAN` to protect paying shoppers.
-- **LLM Resilience:** Namespaced disk caching (`data/llm_cache.json`) prevents fallback outputs from shadowing live Gemini responses, and a 60-second circuit breaker keeps UI interactions instant during quota/auth outages.
+- **LLM Resilience:** Namespaced disk caching (`data/llm_cache.json`) prevents fallback outputs from shadowing live Gemini responses, a `12s` HTTP request timeout bounds tail latency, and a 60-second circuit breaker keeps UI interactions instant during quota/auth outages.
+- **Startup Pre-Warming & Frontend Recovery:** FastAPI `lifespan` pre-warms LightGBM, DuckDB health, traffic metrics, catalog SKUs, and SQL blocks before accepting traffic; the frontend adds per-request timeouts, exponential-backoff retries on transient errors, and automatic hydration once the API responds.
 
 ---
 

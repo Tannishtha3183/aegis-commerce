@@ -53,7 +53,7 @@ from src.traffic_classifier import (
     recommend_edge_action,
 )
 
-METRICS_CACHE_TTL_SECONDS = 60.0
+METRICS_CACHE_TTL_SECONDS = 3600.0
 HEALTH_DB_CACHE_TTL_SECONDS = 5.0
 SCRAPE_TIMEOUT_SECONDS = 4.0
 SCRAPE_MAX_BYTES = 2_000_000
@@ -62,6 +62,7 @@ MAX_REDIRECTS = 3
 PRICE_REGEX = re.compile(r"(?:₹|INR|Rs\.?)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", re.IGNORECASE)
 BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".localhost")
 _METRICS_LOCK = threading.Lock()
+_CATALOG_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -351,52 +352,53 @@ def _validate_readonly_sql(raw_sql: str) -> str:
 
 def _get_cached_catalog(app: FastAPI, settings: Settings) -> Dict[str, Any]:
     db_mtime = settings.duckdb_path.stat().st_mtime if settings.duckdb_path.exists() else 0.0
-    cached = getattr(app.state, "catalog_cache", None)
-    if cached is not None and cached["db_mtime"] == db_mtime:
-        return cached["payload"]
+    with _CATALOG_LOCK:
+        cached = getattr(app.state, "catalog_cache", None)
+        if cached is not None and cached["db_mtime"] == db_mtime:
+            return cached["payload"]
 
-    audit_df = audit_catalog_from_duckdb(settings.duckdb_path)
-    with duckdb.connect(str(settings.duckdb_path), read_only=True) as con:
-        raw_df = con.execute(
-            """
-            SELECT sku_id, description, CAST(specs_json AS VARCHAR) AS specs_json
-            FROM product_catalog
-            """
-        ).fetchdf()
-        hits_df = con.execute(
-            """
-            SELECT regexp_extract(endpoint, '(SKU-[0-9]{4})', 1) AS sku_id,
-                   SUM(CASE WHEN traffic_type = 'Friendly_AI_Agent' THEN 1 ELSE 0 END) AS ai_hits_14d,
-                   SUM(CASE WHEN traffic_type = 'Hostile_Scraper' THEN 1 ELSE 0 END) AS scraper_hits_14d
-            FROM web_traffic_logs
-            WHERE regexp_extract(endpoint, '(SKU-[0-9]{4})', 1) != ''
-            GROUP BY sku_id
-            """
-        ).fetchdf()
+        audit_df = audit_catalog_from_duckdb(settings.duckdb_path)
+        with duckdb.connect(str(settings.duckdb_path), read_only=True) as con:
+            raw_df = con.execute(
+                """
+                SELECT sku_id, description, CAST(specs_json AS VARCHAR) AS specs_json
+                FROM product_catalog
+                """
+            ).fetchdf()
+            hits_df = con.execute(
+                """
+                SELECT regexp_extract(endpoint, '(SKU-[0-9]{4})', 1) AS sku_id,
+                       SUM(CASE WHEN traffic_type = 'Friendly_AI_Agent' THEN 1 ELSE 0 END) AS ai_hits_14d,
+                       SUM(CASE WHEN traffic_type = 'Hostile_Scraper' THEN 1 ELSE 0 END) AS scraper_hits_14d
+                FROM web_traffic_logs
+                WHERE regexp_extract(endpoint, '(SKU-[0-9]{4})', 1) != ''
+                GROUP BY sku_id
+                """
+            ).fetchdf()
 
-    merged = audit_df.merge(raw_df, on="sku_id", how="left").merge(hits_df, on="sku_id", how="left")
-    merged["ai_hits_14d"] = merged["ai_hits_14d"].fillna(0).astype(int)
-    merged["scraper_hits_14d"] = merged["scraper_hits_14d"].fillna(0).astype(int)
-    merged.sort_values(["ai_score", "sku_id"], ascending=[True, True], inplace=True)
+        merged = audit_df.merge(raw_df, on="sku_id", how="left").merge(hits_df, on="sku_id", how="left")
+        merged["ai_hits_14d"] = merged["ai_hits_14d"].fillna(0).astype(int)
+        merged["scraper_hits_14d"] = merged["scraper_hits_14d"].fillna(0).astype(int)
+        merged.sort_values(["ai_score", "sku_id"], ascending=[True, True], inplace=True)
 
-    # Also compute empirical ROI baseline anchors for View 03 CFO Simulator.
-    roi_sample = simulate_roi(top_n_skus=50, settings=settings, audit_df=audit_df)
-    records = _json_safe_records(merged)
-    payload = {
-        "total": len(records),
-        "ready_count": int(audit_df["is_ai_ready"].sum()),
-        "gap_count": int((~audit_df["is_ai_ready"]).sum()),
-        "mean_score": round(float(audit_df["ai_score"].mean()), 1),
-        "skus": records,
-        "roi_baseline": {
-            **roi_sample.empirical_baseline,
-            "assumptions": roi_sample.assumptions,
-            "gap_skus_total": roi_sample.gap_skus_total,
-            "skus_total": roi_sample.skus_total,
-        },
-    }
-    app.state.catalog_cache = {"db_mtime": db_mtime, "payload": payload}
-    return payload
+        # Also compute empirical ROI baseline anchors for View 03 CFO Simulator.
+        roi_sample = simulate_roi(top_n_skus=50, settings=settings, audit_df=audit_df)
+        records = _json_safe_records(merged)
+        payload = {
+            "total": len(records),
+            "ready_count": int(audit_df["is_ai_ready"].sum()),
+            "gap_count": int((~audit_df["is_ai_ready"]).sum()),
+            "mean_score": round(float(audit_df["ai_score"].mean()), 1),
+            "skus": records,
+            "roi_baseline": {
+                **roi_sample.empirical_baseline,
+                "assumptions": roi_sample.assumptions,
+                "gap_skus_total": roi_sample.gap_skus_total,
+                "skus_total": roi_sample.skus_total,
+            },
+        }
+        app.state.catalog_cache = {"db_mtime": db_mtime, "payload": payload}
+        return payload
 
 
 def _get_cached_traffic_metrics(
@@ -704,6 +706,53 @@ def _warm_classifier(settings: Settings) -> Dict[str, Any]:
     return bundle
 
 
+def _probe_duckdb_health(app: FastAPI, app_cfg: Settings, force: bool = False) -> Dict[str, Any]:
+    """Return cached DuckDB connectivity/row counts (invalidated by TTL or mtime)."""
+    db_mtime = app_cfg.duckdb_path.stat().st_mtime if app_cfg.duckdb_path.exists() else 0.0
+    now = time.monotonic()
+    cached_db = getattr(app.state, "health_db_cache", None)
+    if (
+        not force
+        and cached_db is not None
+        and cached_db["db_mtime"] == db_mtime
+        and (now - cached_db["checked_at"]) < HEALTH_DB_CACHE_TTL_SECONDS
+    ):
+        db_status = dict(cached_db["status"])
+        db_status["cached"] = True
+        return db_status
+
+    db_status: Dict[str, Any] = {
+        "connected": False,
+        "path": str(app_cfg.duckdb_path),
+        "cached": False,
+    }
+    t0 = time.perf_counter()
+    try:
+        with duckdb.connect(str(app_cfg.duckdb_path), read_only=True) as con:
+            traffic_rows = int(
+                con.execute("SELECT COUNT(*) FROM web_traffic_logs").fetchone()[0]
+            )
+            catalog_rows = int(
+                con.execute("SELECT COUNT(*) FROM product_catalog").fetchone()[0]
+            )
+        db_status.update(
+            {
+                "connected": True,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "web_traffic_logs_rows": traffic_rows,
+                "product_catalog_rows": catalog_rows,
+            }
+        )
+    except Exception as exc:
+        db_status["error"] = str(exc)
+    app.state.health_db_cache = {
+        "db_mtime": db_mtime,
+        "checked_at": now,
+        "status": db_status,
+    }
+    return db_status
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
 
@@ -714,15 +763,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.metrics_cache = None
         app.state.health_db_cache = None
         app.state.catalog_cache = None
+        app.state.sql_blocks_cache = None
         try:
             app.state.classifier_bundle = _warm_classifier(cfg)
         except Exception as exc:
             app.state.model_load_error = str(exc)
         else:
             app.state.model_load_error = None
+        # Pre-warm every read endpoint so the very first user request hits RAM in <5ms.
+        try:
+            if cfg.analytics_sql_path.exists():
+                app.state.sql_blocks_cache = _load_sql_blocks(cfg.analytics_sql_path)
+        except Exception:
+            pass
         try:
             if cfg.duckdb_path.exists():
+                _probe_duckdb_health(app, cfg, force=True)
                 _get_cached_traffic_metrics(app, cfg, refresh=True)
+                _get_cached_catalog(app, cfg)
         except Exception:
             pass
         yield
@@ -805,45 +863,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
         )
 
+    @application.get("/", tags=["System"])
+    def root():
+        return {
+            "service": "agentic-commerce-engine",
+            "status": "ok",
+            "version": "1.0.0",
+            "endpoints": {
+                "health": "/health",
+                "docs": "/docs",
+                "metrics": "/metrics/traffic",
+                "predict": "/predict/session",
+                "audit": "/audit/product",
+                "catalog": "/catalog/skus",
+                "sql_queries": "/sql/queries",
+                "sql_run": "/sql/run",
+            },
+        }
+
     @application.get("/health", response_model=HealthResponse, tags=["System"])
     def health(request: Request):
         app_cfg: Settings = request.app.state.settings
-        db_mtime = app_cfg.duckdb_path.stat().st_mtime if app_cfg.duckdb_path.exists() else 0.0
-        now = time.monotonic()
-        cached_db = getattr(request.app.state, "health_db_cache", None)
-        if (
-            cached_db is not None
-            and cached_db["db_mtime"] == db_mtime
-            and (now - cached_db["checked_at"]) < HEALTH_DB_CACHE_TTL_SECONDS
-        ):
-            db_status = dict(cached_db["status"])
-            db_status["cached"] = True
-        else:
-            db_status = {"connected": False, "path": str(app_cfg.duckdb_path), "cached": False}
-            t0 = time.perf_counter()
-            try:
-                with duckdb.connect(str(app_cfg.duckdb_path), read_only=True) as con:
-                    traffic_rows = int(
-                        con.execute("SELECT COUNT(*) FROM web_traffic_logs").fetchone()[0]
-                    )
-                    catalog_rows = int(
-                        con.execute("SELECT COUNT(*) FROM product_catalog").fetchone()[0]
-                    )
-                db_status.update(
-                    {
-                        "connected": True,
-                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                        "web_traffic_logs_rows": traffic_rows,
-                        "product_catalog_rows": catalog_rows,
-                    }
-                )
-            except Exception as exc:
-                db_status["error"] = str(exc)
-            request.app.state.health_db_cache = {
-                "db_mtime": db_mtime,
-                "checked_at": now,
-                "status": db_status,
-            }
+        db_status = _probe_duckdb_health(request.app, app_cfg)
 
         bundle = getattr(request.app.state, "classifier_bundle", None)
         model_status: Dict[str, Any] = {
@@ -1059,7 +1100,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.get("/sql/queries", tags=["Analytics"])
     def sql_queries(request: Request):
         app_cfg: Settings = request.app.state.settings
-        blocks = _load_sql_blocks(app_cfg.analytics_sql_path)
+        blocks = getattr(request.app.state, "sql_blocks_cache", None)
+        if blocks is None:
+            blocks = _load_sql_blocks(app_cfg.analytics_sql_path)
+            request.app.state.sql_blocks_cache = blocks
         items = []
         for idx, meta in enumerate(SQL_QUERY_META):
             items.append(

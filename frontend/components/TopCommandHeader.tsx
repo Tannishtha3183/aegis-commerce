@@ -21,6 +21,7 @@ interface TopCommandHeaderProps {
   health: HealthData | null;
   apiLatencyMs: number | null;
   apiError: string | null;
+  isWaking?: boolean;
 }
 
 export function TopCommandHeader({
@@ -30,8 +31,10 @@ export function TopCommandHeader({
   health,
   apiLatencyMs,
   apiError,
+  isWaking = false,
 }: TopCommandHeaderProps) {
   const isHealthy = health?.status === "healthy" && !apiError;
+  const statusLabel = isHealthy ? "Live" : isWaking ? "Waking" : "Offline";
   const shownLatency =
     apiLatencyMs !== null
       ? `${apiLatencyMs.toFixed(1)} ms`
@@ -125,22 +128,24 @@ export function TopCommandHeader({
               "hidden lg:flex items-center gap-2 rounded-full border px-3 py-1.5 font-mono text-[11px] tabular-nums transition-colors",
               isHealthy
                 ? "border-sage/20 bg-white/80 text-ink"
+                : isWaking
+                ? "border-sage/25 bg-mist/70 text-ink"
                 : "border-sandInk/25 bg-sand text-sandInk"
             )}
             title="Live FastAPI + DuckDB round-trip latency"
           >
             <span className="relative flex h-2 w-2">
-              {isHealthy && (
+              {(isHealthy || isWaking) && (
                 <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-sage opacity-45" />
               )}
               <span
                 className={clsx(
                   "relative inline-flex h-2 w-2 rounded-full",
-                  isHealthy ? "bg-sage" : "bg-sandInk"
+                  isHealthy || isWaking ? "bg-sage" : "bg-sandInk"
                 )}
               />
             </span>
-            <span className="text-muted">Live</span>
+            <span className="text-muted">{statusLabel}</span>
             <span className="font-semibold text-ink">{shownLatency}</span>
           </div>
 

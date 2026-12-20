@@ -1,7 +1,7 @@
 """AI Digital Shelf Auditor, Discoverability Scorer (0-100), and Gemini Optimizer.
 
 Evaluates any retail product (from DuckDB or live user input) across 5 weighted
-dimensions totaling 100 points, integrates ``google-genai`` (``gemini-2.5-flash``)
+dimensions totaling 100 points, integrates ``google-genai`` (``gemini-3.5-flash-lite``)
 with RAM + persistent JSON disk caching (``data/llm_cache.json``) and optional
 Streamlit ``@st.cache_data`` integration, and falls back seamlessly to a factual
 deterministic optimizer whenever ``GEMINI_API_KEY`` is absent or unavailable.
@@ -662,11 +662,14 @@ def _call_gemini_optimizer(
     api_key: str,
     model_name: str,
 ) -> Dict[str, Any]:
-    """Invoke google-genai (gemini-2.5-flash) with strict JSON schema output."""
+    """Invoke google-genai (gemini-3.5-flash-lite) with strict JSON schema output."""
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=12_000),
+    )
     prompt = (
         "You are an AI shopping-agent merchandising expert for an Indian e-commerce catalog.\n"
         "Strictly DO NOT invent specifications, warranties, certifications, or prices not present in the input.\n"
